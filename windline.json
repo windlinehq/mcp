@@ -5,7 +5,11 @@
   "icon": { "path": "src/icon.svg", "monochrome": true },
   "entry": "src/index.ts",
   "provides": ["settings@1", "tools@1"],
+  "want": ["secret@1"],
   "permissions": [
+    "secret.plugin.windline-mcp.read",
+    "secret.plugin.windline-mcp.write",
+    "secret.plugin.windline-mcp.delete",
     "settings.providers.windline-mcp.read",
     "settings.providers.windline-mcp.write",
     "settings.providers.windline-mcp.action.*"

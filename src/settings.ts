@@ -282,21 +282,26 @@ export function openSettings(context: PluginContext, registry: Registry) {
         await registry.servers.get(id.split(".")[0])?.login?.finish(String(patch[id]));
         return;
       }
-      const { entries, changed } = prepare(patch);
-      store.save(entries);
+      let changed: Set<string> = new Set();
+      await store.change(() => {
+        const next = prepare(patch);
+        if (next.issues.length) throw new Error("MCP settings changed. Retry the edit.");
+        changed = next.changed;
+        return next.entries;
+      });
       for (const name of changed) registry.replace(name);
     },
-    action(id) {
+    async action(id) {
       const split = id.indexOf("-");
       const name = id.slice(split + 1);
       const action = id.slice(0, split);
-      const entry = store.entries.get(name)!;
-      if (action === "remove") {
-        const entries = new Map(store.entries);
-        entries.delete(name);
-        store.save(entries);
-      } else if (action === "forget") {
-        store.save(new Map(store.entries).set(name, { config: entry.config }));
+      if (action === "remove" || action === "forget") {
+        await store.change(() => {
+          const entries = new Map(store.entries);
+          if (action === "remove") entries.delete(name);
+          else entries.set(name, { config: entries.get(name)!.config });
+          return entries;
+        });
       }
       registry.replace(name, action === "connect");
       return { changedSecretIds: action === "remove" ? [name + ".env", name + ".key"] : [] };

@@ -16,7 +16,7 @@ function snapshot(result: SettingsResult) {
   return result.snapshot;
 }
 
-export function fixture(dataDir: string) {
+export function fixture(dataDir: string, storage?: Store) {
   const events: unknown[] = [];
   const ctx = {
     name: "windline-mcp",
@@ -33,7 +33,7 @@ export function fixture(dataDir: string) {
       events.push(args);
     },
   } as unknown as PluginContext;
-  const registry = new Registry(ctx, new Store(dataDir));
+  const registry = new Registry(ctx, storage ?? new Store(dataDir));
   const settings = openSettings(ctx, registry);
   const runs = tools(ctx, registry);
   const scope = settings.scope;

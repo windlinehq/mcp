@@ -42,7 +42,20 @@ The default tool timeout is two minutes. To adjust it, set `timeoutMs` under `[w
 
 Only grant settings access to trusted administrators. The relevant permissions are `settings.providers.windline-mcp.read`, `settings.providers.windline-mcp.write` and `settings.providers.windline-mcp.action.*`. Write access permits running commands as the Windline service account. Settings readers can see command arguments, URLs and pending authorization links. Keep secrets in the dedicated secret fields.
 
-Server connections and credentials are shared across users of this Windline instance. Restrict tool access accordingly. Credentials, including OAuth refresh tokens, are stored in plaintext in the plugin data directory’s `settings.json` with mode `0600`. Protect that directory and backups. Tool arguments and responses can contain private information. The calling plugin and principals with `tools.runs.read` can inspect active runs and the most recent 64 finished calls in memory.
+Server connections and credentials are shared across users of this Windline instance. Restrict tool access accordingly. The plugin stores a reference per server for API keys, secret environment maps and OAuth credentials, including refreshed tokens. The local fallback is plaintext in the plugin data directory’s `settings.json` with mode `0600`. Protect that directory and backups. Tool arguments and responses can contain private information. The calling plugin and principals with `tools.runs.read` can inspect active runs and the most recent 64 finished calls in memory.
+
+## Windline secret storage
+
+The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
+
+Grant the Core user attached to `plugin:windline-mcp` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
+
+```sh
+windline permission grant "$user" secret.plugin.windline-mcp.read secret.plugin.windline-mcp.write secret.plugin.windline-mcp.delete
+windline plugin mcp migrate-secrets
+```
+
+Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
 
 ## Verify
 

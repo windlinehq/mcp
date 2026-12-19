@@ -1,20 +1,31 @@
 import { SETTINGS_EDITABLE_FIELDS, SETTINGS_EVENT_SCHEMAS, TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginDefinition, SettingsScopeProvider, ToolsScopeProvider } from "@windline/sdk";
+import type { PluginContext, PluginDefinition, SettingsScopeProvider, ToolsScopeProvider } from "@windline/sdk";
 import { tools } from "./runs";
 import { Store } from "./config";
 import { Registry } from "./servers";
 import { openSettings } from "./settings";
 
-let state: { tools: ReturnType<typeof tools>; settings: Awaited<ReturnType<typeof openSettings>> } | undefined;
+type State = { store: Store; tools: ReturnType<typeof tools>; settings: Awaited<ReturnType<typeof openSettings>> };
+let context: PluginContext | undefined;
+let opening: Promise<State> | undefined;
+
+// Optional providers may start after MCP. Resolve saved links on first use.
+function ready() {
+  const ctx = context;
+  if (!ctx) throw new Error("MCP is unavailable.");
+  return opening ??= Store.open(ctx).then(store => {
+    const registry = new Registry(ctx, store);
+    return { store, settings: openSettings(ctx, registry), tools: tools(ctx, registry) };
+  }).catch(error => { opening = undefined; throw error; });
+}
 
 // Core binds method descriptors before init, so resolve the live provider on each call.
-function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: NonNullable<typeof state>) => T) {
+function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: State) => T) {
   return Object.fromEntries(
     keys.map((key) => [
       key,
-      (...args: unknown[]) => {
-        if (!state) throw new Error("MCP is unavailable.");
-        const provider = select(state);
+      async (...args: unknown[]) => {
+        const provider = select(await ready());
         return Reflect.apply(provider[key] as Function, provider, args);
       },
     ]),
@@ -34,14 +45,21 @@ export default {
   },
   editableFields: { ...SETTINGS_EDITABLE_FIELDS, ...TOOLS_EDITABLE_FIELDS },
   eventSchemas: SETTINGS_EVENT_SCHEMAS,
-  async init(context) {
-    const registry = new Registry(context, new Store(context.dataDir));
-    state = { settings: openSettings(context, registry), tools: tools(context, registry) };
+  init(ctx) { context = ctx; },
+  async run({ args }) {
+    if (args.length !== 1 || args[0] !== "migrate-secrets") {
+      console.error("Usage: windline plugin mcp migrate-secrets");
+      return 2;
+    }
+    const { store } = await ready();
+    console.log("Migrated credentials:", await store.change(() => store.entries, true));
+    return 0;
   },
   async unload() {
-    const ready = state;
-    state = undefined;
-    ready?.settings.dispose();
-    await ready?.tools.close();
+    context = undefined;
+    const state = await opening?.catch(() => undefined);
+    opening = undefined;
+    state?.settings.dispose();
+    await state?.tools.close();
   },
 } satisfies PluginDefinition;

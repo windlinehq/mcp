@@ -95,9 +95,12 @@ export class Server {
       this.login = new Login(
         config,
         store.entries.get(config.name)?.credentials ?? {},
-        (credentials) => {
-          if (this.lifetime.signal.aborted) throw new Error("Server removed.");
-          store.save(new Map(store.entries).set(config.name, { config, credentials }));
+        async (credentials) => {
+          await store.change(() => {
+            if (this.lifetime.signal.aborted || store.entries.get(config.name)?.config !== config)
+              throw new Error("Server removed.");
+            return new Map(store.entries).set(config.name, { config, credentials });
+          });
         },
         (state) => {
           if (state === "success") {

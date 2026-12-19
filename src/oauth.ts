@@ -24,7 +24,7 @@ export class Login implements OAuthClientProvider {
   constructor(
     readonly config: OAuthConfig,
     private credentials: Credentials,
-    private persist: (credentials: Credentials) => void,
+    private persist: (credentials: Credentials) => Promise<void>,
     private changed: (status: "pending" | "success" | "failed") => void,
   ) {
     this.redirectUrl = `http://127.0.0.1:${config.port}/callback`;
@@ -39,22 +39,22 @@ export class Login implements OAuthClientProvider {
     };
   }
 
-  private update(next: Credentials) {
+  private async update(next: Credentials) {
     if (this.closed) throw new Error("Connection closed.");
-    this.persist(next);
+    await this.persist(next);
     this.credentials = next;
   }
   clientInformation() {
     return this.config.clientId ? { client_id: this.config.clientId } : this.credentials.client;
   }
   saveClientInformation(client: StoredOAuthClientInformation) {
-    this.update({ ...this.credentials, client });
+    return this.update({ ...this.credentials, client });
   }
   tokens() {
     return this.credentials.tokens;
   }
   saveTokens(tokens: StoredOAuthTokens) {
-    this.update({ ...this.credentials, tokens });
+    return this.update({ ...this.credentials, tokens });
   }
   saveDiscoveryState(state: OAuthDiscoveryState) {
     this.discovery = state;
@@ -73,11 +73,11 @@ export class Login implements OAuthClientProvider {
     if (this.closed || this.exchanging || this.link) throw new Error("Login unavailable.");
     return (this.nonce = crypto.randomUUID());
   }
-  invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery") {
+  async invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery") {
     if (scope === "all" || scope === "discovery") this.discovery = undefined;
     if (scope === "all" || scope === "verifier") this.verifier = undefined;
-    if (scope === "all" || scope === "client") this.update({});
-    if (scope === "tokens") this.update({ client: this.credentials.client });
+    if (scope === "all" || scope === "client") await this.update({});
+    if (scope === "tokens") await this.update({ client: this.credentials.client });
   }
 
   redirectToAuthorization(url: URL) {

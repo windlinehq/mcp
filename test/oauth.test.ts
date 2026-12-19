@@ -1,3 +1,6 @@
+import type { PluginContext } from "@windline/sdk";
+import { Store } from "../src/config";
+import { vault } from "./vault";
 import { test, expect } from "bun:test";
 import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +10,8 @@ import { caller, fixture, rpc } from "./helpers";
 
 test("OAuth challenge, dynamic registration, state, PKCE, token persistence, refresh and logout", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
+  const secrets = vault();
+  const ctx = { dataDir: tmp.path, scopes: secrets.scopes } as PluginContext;
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = probe.port!;
   await probe.stop(true);
@@ -57,7 +62,7 @@ test("OAuth challenge, dynamic registration, state, PKCE, token persistence, ref
     },
   });
   {
-    await using app = fixture(tmp.path);
+    await using app = fixture(tmp.path, await Store.open(ctx));
     expect(
       (
         await app.edit({
@@ -89,12 +94,16 @@ test("OAuth challenge, dynamic registration, state, PKCE, token persistence, ref
     expect(await app.tools.listTools(caller)).toHaveLength(1);
     expect(JSON.stringify(await app.open())).not.toContain("refresh-private");
   }
+  expect(await Bun.file(join(tmp.path, "settings.json")).text()).not.toContain("refresh-private");
+  expect([...secrets.values.values()].join("")).toContain("refresh-private");
   expired = true;
-  await using app = fixture(tmp.path);
+  await using app = fixture(tmp.path, await Store.open(ctx));
   expect(await app.tools.listTools(caller)).toHaveLength(1);
   expect(grants[1].get("refresh_token")).toBe("refresh-private");
   expect(registered).toBe(1);
+  expect([...secrets.values.values()].join("")).toContain("renewed");
   await app.action("forget-protected");
+  expect(secrets.values.size).toBe(0);
   expect(await app.tools.listTools(caller)).toEqual([]);
   expect(await Bun.file(join(tmp.path, "settings.json")).text()).not.toContain("refresh-private");
 

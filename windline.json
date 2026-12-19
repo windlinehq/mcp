@@ -4,21 +4,126 @@
   "displayName": "MCP Servers",
   "icon": { "path": "src/icon.svg", "monochrome": true },
   "entry": "src/index.ts",
-  "provides": ["settings@1", "tools@1"],
+  "provides": ["tools@1"],
   "want": ["secret@1"],
   "permissions": [
+    "config.plugins.windline-mcp.read",
+    "config.plugins.windline-mcp.write",
+    "config.plugins.windline-mcp.action.*",
     "secret.plugin.windline-mcp.read",
     "secret.plugin.windline-mcp.write",
-    "secret.plugin.windline-mcp.delete",
-    "settings.providers.windline-mcp.read",
-    "settings.providers.windline-mcp.write",
-    "settings.providers.windline-mcp.action.*"
+    "secret.plugin.windline-mcp.rotate",
+    "secret.plugin.windline-mcp.delete"
   ],
   "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "MCP Servers",
+    "description": "Shared MCP server connections and tool call limits.",
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 3600000 }
+      "timeoutMs": {
+        "title": "Tool timeout",
+        "description": "Maximum time allowed for each MCP tool call.",
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 3600000,
+        "default": 120000,
+        "x-windline": {
+          "editable": true,
+          "live": true,
+          "group": "Runtime",
+          "control": "duration",
+          "unit": "ms"
+        }
+      },
+      "servers": {
+        "title": "MCP servers",
+        "description": "Server definitions keyed by name. Store API keys and environment maps in secret@1 and configure only their provider and ID references here.",
+        "type": "object",
+        "default": {},
+        "propertyNames": { "pattern": "^[a-zA-Z0-9][a-zA-Z0-9-]{0,23}$" },
+        "additionalProperties": { "$ref": "#/$defs/server" },
+        "x-windline": {
+          "editable": true,
+          "live": true,
+          "group": "MCP servers",
+          "control": "json"
+        }
+      }
+    },
+    "$defs": {
+      "secretRef": {
+        "title": "Secret reference",
+        "description": "Reference to a secret stored by the selected secret@1 provider.",
+        "type": "object",
+        "required": ["provider", "id"],
+        "additionalProperties": false,
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 }
+        }
+      },
+      "server": {
+        "oneOf": [
+          { "$ref": "#/$defs/stdioServer" },
+          { "$ref": "#/$defs/httpServer" },
+          { "$ref": "#/$defs/apiKeyServer" },
+          { "$ref": "#/$defs/oauthServer" }
+        ]
+      },
+      "stdioServer": {
+        "title": "Local command",
+        "type": "object",
+        "required": ["kind", "command"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "const": "stdio", "default": "stdio" },
+          "enabled": { "type": "boolean", "default": true },
+          "command": { "type": "string", "minLength": 1, "description": "Executable to run on the Windline host." },
+          "args": { "type": "array", "items": { "type": "string" }, "default": [] },
+          "cwd": { "type": "string", "minLength": 1 },
+          "envRef": { "$ref": "#/$defs/secretRef", "description": "Secret reference containing a JSON object of environment variables." }
+        }
+      },
+      "httpServer": {
+        "title": "Streamable HTTP",
+        "type": "object",
+        "required": ["kind", "url"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "const": "http", "default": "http" },
+          "enabled": { "type": "boolean", "default": true },
+          "url": { "type": "string", "format": "uri", "description": "HTTPS endpoint or loopback HTTP endpoint." }
+        }
+      },
+      "apiKeyServer": {
+        "title": "Streamable HTTP with API key",
+        "type": "object",
+        "required": ["kind", "url", "keyRef"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "const": "apiKey", "default": "apiKey" },
+          "enabled": { "type": "boolean", "default": true },
+          "url": { "type": "string", "format": "uri", "description": "HTTPS endpoint or loopback HTTP endpoint." },
+          "header": { "type": "string", "default": "Authorization", "description": "Header used for the API key." },
+          "keyRef": { "$ref": "#/$defs/secretRef", "description": "Secret reference containing the API key." }
+        }
+      },
+      "oauthServer": {
+        "title": "Streamable HTTP with OAuth",
+        "type": "object",
+        "required": ["kind", "url"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "const": "oauth", "default": "oauth" },
+          "enabled": { "type": "boolean", "default": true },
+          "url": { "type": "string", "format": "uri", "description": "HTTPS endpoint or loopback HTTP endpoint." },
+          "clientId": { "type": "string", "minLength": 1, "description": "Optional public client ID. Leave empty for dynamic registration." },
+          "scope": { "type": "string", "minLength": 1 },
+          "port": { "type": "integer", "minimum": 1024, "maximum": 65535, "default": 33418, "description": "Loopback callback port." }
+        }
+      }
     }
   }
 }

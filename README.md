@@ -1,6 +1,6 @@
 # Windline MCP
 
-This plugin provides `settings@1` and `tools@1`. Add multiple MCP servers in **Settings → MCP Servers**. Each server gets its own connection, credentials and tool names.
+This plugin provides `tools@1`. Configure MCP servers in the `windline-mcp` section of Windline's `config.toml`. Changes to `servers` and `timeoutMs` take effect when the config is committed. The config UI exposes the server definitions as one editable JSON value; status and OAuth controls are provided as dynamic config details and actions.
 
 ## Install
 
@@ -11,18 +11,40 @@ bun ../core/bin/windline.ts plugin install --local "$PWD" --copy
 bun ../core/bin/windline.ts config validate
 ```
 
-Restart Windline to load the plugin. Subsequent server changes take effect on save. For development, run `bun install` and use `--symlink` in place of `--copy`.
+Restart Windline to load the plugin. For development, run `bun install` and use `--symlink` in place of `--copy`.
 
-## Connect a server
+## Configure servers
 
-Choose **Add server**, enter a short unique name such as `docs`, and choose a connection type. Save each server separately.
+Add server records beneath `[windline-mcp.servers.<name>]`. Names may contain letters, digits and hyphens and must be 1–24 characters. Each server supports `stdio`, `http`, `apiKey` or `oauth`.
 
-- **Local command (stdio)** — Enter an executable and add one argument per list item. For example, enter `node` and add `/opt/my-mcp/server.js` as the first argument. The working directory is optional. The secret environment field accepts a JSON object of strings such as `{"SERVICE_TOKEN":"…"}`. The SDK also passes its default environment variables. Windline starts the command directly without a shell. Protocol negotiation may start a short-lived probe process before the session process.
-- **Streamable HTTP** — Enter the full MCP endpoint, for example `https://example.org/mcp`. Plain HTTP is accepted on loopback for local servers.
-- **Streamable HTTP with API key** — Enter the endpoint and the key without a prefix. The default header sends `Authorization: Bearer <key>`. A custom header such as `X-API-Key` sends the key as entered. Changing the destination or header requires entering the key again.
-- **Streamable HTTP with OAuth** — Use dynamic client registration or enter a registered public client ID. Register the callback `http://127.0.0.1:33418/callback` if required, adjusting the port to match Settings. Save, select **Sign in**, then **Authorize in browser**. Check the destination and requested access. If your browser is on another machine and cannot reach the callback, copy the full returned loopback URL into **Returned URL** and save it by itself. Links expire after five minutes. Use distinct callback ports for concurrent sign-ins.
+```toml
+[windline-mcp]
+timeoutMs = 120000
 
-The server group shows connection status and tool count. **Reconnect** starts a fresh connection using the last saved settings. Disable a server to retain its configuration while taking its tools offline. **Sign out** forgets the local OAuth credentials. To revoke a grant at the provider, use the provider’s account controls.
+[windline-mcp.servers.docs]
+kind = "stdio"
+command = "node"
+args = ["/opt/my-mcp/server.js"]
+enabled = true
+
+[windline-mcp.servers.internal]
+kind = "apiKey"
+url = "https://example.org/mcp"
+keyRef = { provider = "vault", id = "secret-id" }
+
+[windline-mcp.servers.calendar]
+kind = "oauth"
+url = "https://calendar.example.org/mcp"
+port = 33418
+```
+
+For a local command, Windline runs the executable directly without a shell. Use `cwd` to set its working directory. Store environment variables as a JSON object in a `secret@1` secret and reference it with `envRef = { provider = "vault", id = "secret-id" }`. For API keys, reference a secret containing the raw key with `keyRef`. The default header sends `Authorization: Bearer <key>`; a custom header such as `X-API-Key` sends the key as stored. A reference contains only the provider and secret ID. Raw secret values never go in `config.toml` or config descriptions.
+
+HTTP endpoints must use HTTPS. HTTP is accepted only for loopback hosts. URLs cannot include credentials or fragments.
+
+OAuth supports dynamic client registration or a registered public `clientId`. Register `http://127.0.0.1:33418/callback` with the provider when required; adjust `port` for concurrent sign-ins. OAuth links appear in config details after choosing **Sign in**. If the browser is on another machine and cannot reach the callback, use the **Use returned OAuth URL** action and paste the full loopback URL. The callback value is transient and is never stored in the config. Links expire after five minutes.
+
+The config details show connection status and tool count. **Reconnect** starts a fresh connection with committed values. Disable a server to keep its config while taking its tools offline. **Sign out** deletes its stored OAuth client and token data. To revoke access at the provider, also use the provider's account controls.
 
 ## Use tools
 
@@ -34,28 +56,17 @@ Windline Agent can find the deferred tools through `tool_search` and invoke them
 
 Each tool exposes its input schema and stores its original name in metadata. Long names and names containing unsupported characters get a short hash suffix. Tool results preserve text, images and resource references. Structured content becomes JSON text. Audio and embedded binary resources become attachments.
 
-The official TypeScript client negotiates the [2026-07-28 protocol](https://modelcontextprotocol.io/specification/2026-07-28) and older session-based revisions. It supports [stdio and Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), including SSE responses on the MCP endpoint, and [OAuth discovery and PKCE](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization). Dedicated legacy HTTP+SSE endpoints and interactive server requests such as elicitation are outside this plugin’s scope.
+The official TypeScript client negotiates the [2026-07-28 protocol](https://modelcontextprotocol.io/specification/2026-07-28) and older session-based revisions. It supports [stdio and Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), including SSE responses on the MCP endpoint, and [OAuth discovery and PKCE](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization). Dedicated legacy HTTP+SSE endpoints and interactive server requests such as elicitation are outside this plugin's scope.
 
-The default tool timeout is two minutes. To adjust it, set `timeoutMs` under `[windline-mcp]` in Windline’s configuration. A shorter caller deadline takes priority. Cancellation cannot undo operations a server has already performed.
+The default tool timeout is two minutes. Set `timeoutMs` under `[windline-mcp]` to change it. A shorter caller deadline takes priority. Cancellation cannot undo operations a server has already performed.
 
-## Access and storage
+## Access and secret storage
 
-Only grant settings access to trusted administrators. The relevant permissions are `settings.providers.windline-mcp.read`, `settings.providers.windline-mcp.write` and `settings.providers.windline-mcp.action.*`. Write access permits running commands as the Windline service account. Settings readers can see command arguments, URLs and pending authorization links. Keep secrets in the dedicated secret fields.
+Only grant config write and action access to trusted administrators. The permissions are `config.plugins.windline-mcp.read`, `config.plugins.windline-mcp.write` and `config.plugins.windline-mcp.action.*`. Config write access allows changing local commands and URLs; commands run as the Windline service account. Config readers can see commands, arguments, URLs, secret references and pending OAuth authorization links. Server connections and credentials are shared across users of this Windline instance, so restrict MCP tool access accordingly.
 
-Server connections and credentials are shared across users of this Windline instance. Restrict tool access accordingly. The plugin stores a reference per server for API keys, secret environment maps and OAuth credentials, including refreshed tokens. The local fallback is plaintext in the plugin data directory’s `settings.json` with mode `0600`. Protect that directory and backups. Tool arguments and responses can contain private information. The calling plugin and principals with `tools.runs.read` can inspect active runs and the most recent 64 finished calls in memory.
+The plugin stores API keys, environment maps and OAuth credentials in `secret@1`. OAuth client and token values, including refreshed tokens, are stored in the active secret provider under plugin-scoped records. The plugin prefers `windline-localsecret`; otherwise it uses the sole active `secret@1` provider. OAuth sign-in cannot save credentials if there is no unambiguous active secret provider. There is no local plaintext fallback. Protect the secret provider and its backups. Tool arguments and responses can contain private information. The calling plugin and principals with `tools.runs.read` can inspect active runs and the most recent 64 finished calls in memory.
 
-## Windline secret storage
-
-The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
-
-Grant the Core user attached to `plugin:windline-mcp` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
-
-```sh
-windline permission grant "$user" secret.plugin.windline-mcp.read secret.plugin.windline-mcp.write secret.plugin.windline-mcp.delete
-windline plugin mcp migrate-secrets
-```
-
-Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
+The MCP plugin needs `secret.plugin.windline-mcp.read`, `.write`, `.rotate` and `.delete` permissions to read configured credentials, persist OAuth tokens and clear them on sign-out. The plugin manifest declares these permissions. The service user attached to `plugin:windline-mcp` must have the corresponding grants when the selected secret provider enforces them.
 
 ## Verify
 

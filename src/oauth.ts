@@ -8,7 +8,7 @@ import {
 import { type Credentials, type OAuthConfig, secureUrl } from "./config";
 
 // The SDK owns discovery, PKCE, registration, issuer checks and token refresh.
-// Only the durable issuer-stamped credentials go to disk.
+// Durable credentials are held by secret@1; transient login state stays in memory.
 export class Login implements OAuthClientProvider {
   readonly sdkLogger = {};
   readonly redirectUrl: string;
@@ -52,6 +52,9 @@ export class Login implements OAuthClientProvider {
   }
   tokens() {
     return this.credentials.tokens;
+  }
+  restore(credentials: Credentials) {
+    if (!this.closed && !this.link && !this.exchanging) this.credentials = credentials;
   }
   saveTokens(tokens: StoredOAuthTokens) {
     return this.update({ ...this.credentials, tokens });
@@ -127,7 +130,7 @@ export class Login implements OAuthClientProvider {
       }).finishAuth(new URL(value).searchParams);
       ok = true;
     } catch {
-      // Never surface the callback, token response or SDK error to settings.
+      // Never surface the callback, token response or SDK error to config details.
     } finally {
       this.verifier = undefined;
       this.exchanging = false;

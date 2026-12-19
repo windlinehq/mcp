@@ -12,8 +12,10 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { PluginContext, ToolResult, ToolSpec } from "@windline/sdk";
-import { Store, type Config } from "./config";
+import { type ServerConfig } from "./config";
+import { RuntimeConfig } from "./config-runtime";
 import { Login, boundedFetch } from "./oauth";
+import { readEnvironment, readSecretValue } from "./secrets";
 
 function describe(provider: string, server: string, tool: Tool): ToolSpec {
   const prefix = `mcp__${server}__`;
@@ -87,31 +89,25 @@ export class Server {
   login?: Login;
   status = "Waiting for discovery";
   constructor(
-    readonly config: Config,
+    readonly name: string,
+    readonly config: ServerConfig,
     private registry: Registry,
   ) {
     if (config.kind === "oauth") {
-      const store = registry.store;
       this.login = new Login(
         config,
-        store.entries.get(config.name)?.credentials ?? {},
-        async (credentials) => {
-          await store.change(() => {
-            if (this.lifetime.signal.aborted || store.entries.get(config.name)?.config !== config)
-              throw new Error("Server removed.");
-            return new Map(store.entries).set(config.name, { config, credentials });
-          });
-        },
+        {},
+        (credentials) => registry.runtime.saveOAuth(name, config, credentials),
         (state) => {
           if (state === "success") {
-            registry.replace(config.name);
+            void registry.replace(name);
             return;
           }
           this.status = state === "pending" ? "Open the sign-in link below." : "Sign-in expired or failed. Try again.";
           this.publish([]);
         },
       );
-      if (!this.login.tokens()) this.status = "Sign in to connect.";
+      this.status = "Sign in to connect.";
     }
   }
 
@@ -121,7 +117,7 @@ export class Server {
     const duplicates = new Set<string>();
     if (this.client)
       for (const tool of tools) {
-        const spec = describe(this.registry.context.name, this.config.name, tool);
+        const spec = describe(this.registry.context.name, this.name, tool);
         if (routes.has(spec.name)) duplicates.add(spec.name);
         routes.set(spec.name, { spec, tool, client: this.client, valid: inputValidator(tool) });
       }
@@ -175,24 +171,32 @@ export class Server {
 
   ensure(interactive = false, refresh = false) {
     if (this.pending) return this.pending;
-    if (
-      this.lifetime.signal.aborted ||
-      Date.now() < this.retryAt ||
-      this.login?.link ||
-      this.login?.exchanging ||
-      (this.login && !this.login.tokens() && !interactive)
-    )
-      return;
-    if (this.client && (!refresh || this.client.getProtocolEra() !== "modern")) return;
-    this.pending = (this.client ? this.refresh(this.client) : this.connect()).finally(() => {
+    this.pending = this.start(interactive, refresh).finally(() => {
       this.pending = undefined;
     });
     return this.pending;
   }
 
+  private async start(interactive: boolean, refresh: boolean) {
+    if (this.lifetime.signal.aborted || Date.now() < this.retryAt) return;
+    if (this.login && this.config.kind === "oauth" && !this.client && !this.login.link) {
+      try {
+        this.login.restore(await this.registry.runtime.credentials(this.name, this.config));
+      } catch {
+        this.status = "Could not read saved OAuth credentials. Check secret provider access.";
+        this.publish([]);
+        return;
+      }
+    }
+    if (this.login?.link || this.login?.exchanging || (this.login && !this.login.tokens() && !interactive)) return;
+    if (this.client && (!refresh || this.client.getProtocolEra() !== "modern")) return;
+    await (this.client ? this.refresh(this.client) : this.connect());
+  }
+
   private async connect() {
     const config = this.config;
     this.status = "Connecting…";
+    this.registry.changed();
     const client = (this.client = new Client(
       { name: "windline-mcp", version: "0.1.0" },
       {
@@ -218,18 +222,22 @@ export class Server {
     try {
       const transport =
         config.kind === "stdio"
-          ? new StdioClientTransport({ ...config, stderr: "ignore" })
+          ? new StdioClientTransport({
+              command: config.command,
+              args: config.args,
+              ...(config.cwd ? { cwd: config.cwd } : {}),
+              ...(config.envRef ? { env: await readEnvironment(this.registry.context, config.envRef) } : {}),
+              stderr: "ignore",
+            })
           : new StreamableHTTPClientTransport(new URL(config.url), {
               authProvider: this.login,
               requestInit: {
                 redirect: "error",
-                headers:
-                  config.kind === "apiKey"
-                    ? {
-                        [config.header]:
-                          config.header.toLowerCase() === "authorization" ? "Bearer " + config.key : config.key,
-                      }
-                    : {},
+                headers: config.kind === "apiKey"
+                  ? await readSecretValue(this.registry.context, config.keyRef).then((key) => ({
+                      [config.header]: config.header.toLowerCase() === "authorization" ? "Bearer " + key : key,
+                    }))
+                  : {},
               },
               fetch: (input, init) => {
                 const url = new URL(input instanceof Request ? input.url : input);
@@ -282,25 +290,37 @@ export class Registry {
 
   constructor(
     readonly context: PluginContext,
-    readonly store: Store,
+    readonly runtime: RuntimeConfig,
   ) {
-    for (const { config } of store.entries.values()) {
-      if (config.enabled) this.servers.set(config.name, new Server(config, this));
-    }
+    for (const [name, config] of runtime.servers) if (config.enabled) this.servers.set(name, new Server(name, config, this));
   }
 
-  replace(name: string, interactive = false) {
+  async replace(name: string, interactive = false) {
     const old = this.servers.get(name);
     this.servers.delete(name);
     if (old) {
       const closing = old.close().finally(() => this.closing.delete(closing));
       this.closing.add(closing);
+      await closing;
     }
-    const config = this.store.entries.get(name)?.config;
+    const config = this.runtime.get(name);
     if (config?.enabled) {
-      const server = new Server(config, this);
+      const server = new Server(name, config, this);
       this.servers.set(name, server);
-      void server.ensure(interactive);
+      await server.ensure(interactive);
+    }
+  }
+
+  async reconcile() {
+    const names = new Set([...this.servers.keys(), ...this.runtime.servers.keys()]);
+    for (const name of names) {
+      const current = this.servers.get(name);
+      const next = this.runtime.get(name);
+      if (!next || !next.enabled) {
+        if (current) await this.replace(name);
+      } else if (!current || !isDeepStrictEqual(current.config, next)) {
+        await this.replace(name);
+      }
     }
   }
 

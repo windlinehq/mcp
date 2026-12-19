@@ -50,7 +50,8 @@ export function tools(context: PluginContext, registry: Registry) {
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1))
       return invalid("Invalid timeout.");
     if (records.has(callId)) return invalid("Call ID already used.");
-    const limit = Number(context.config.timeoutMs ?? 120000);
+    const timeout = context.config.get().timeoutMs;
+    const limit = typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout >= 1000 ? timeout : 120000;
     const now = new Date().toISOString();
     const record: ToolRunRecord = {
       provider: context.name,
@@ -102,7 +103,7 @@ export function tools(context: PluginContext, registry: Registry) {
           return invalid("Invalid arguments. Check the MCP tool schema.");
         if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout)
           return failure("TOOL_TIMEOUT", "MCP request timed out.", true);
-        return failure("TOOL_EXECUTION_ERROR", "MCP call failed. Check the server in Settings.");
+        return failure("TOOL_EXECUTION_ERROR", "MCP call failed. Check the server config details.");
       });
       signal.removeEventListener("abort", abort);
       record.status = result.cancelled ? "aborted" : result.isError ? "failed" : "completed";

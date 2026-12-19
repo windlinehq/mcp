@@ -1,65 +1,91 @@
-import { SETTINGS_EDITABLE_FIELDS, SETTINGS_EVENT_SCHEMAS, TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginContext, PluginDefinition, SettingsScopeProvider, ToolsScopeProvider } from "@windline/sdk";
+import type { ConfigExtension, ConfigInvocation, ConfigQuery, ConfigRecord, PluginContext, PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
 import { tools } from "./runs";
-import { Store } from "./config";
+import { validateConfig } from "./config";
+import { createConfigExtension } from "./config-details";
+import { RuntimeConfig } from "./config-runtime";
 import { Registry } from "./servers";
-import { openSettings } from "./settings";
 
-type State = { store: Store; tools: ReturnType<typeof tools>; settings: Awaited<ReturnType<typeof openSettings>> };
-let context: PluginContext | undefined;
-let opening: Promise<State> | undefined;
+type State = {
+  runtime: RuntimeConfig;
+  registry: Registry;
+  tools: ReturnType<typeof tools>;
+  config: ConfigExtension;
+};
 
-// Optional providers may start after MCP. Resolve saved links on first use.
-function ready() {
-  const ctx = context;
-  if (!ctx) throw new Error("MCP is unavailable.");
-  return opening ??= Store.open(ctx).then(store => {
-    const registry = new Registry(ctx, store);
-    return { store, settings: openSettings(ctx, registry), tools: tools(ctx, registry) };
-  }).catch(error => { opening = undefined; throw error; });
+export function createMcpPlugin() {
+  let context: PluginContext | undefined;
+  let opening: Promise<State> | undefined;
+  let unsubscribe: (() => void) | undefined;
+
+  function ready() {
+    const ctx = context;
+    if (!ctx) throw new Error("MCP is unavailable.");
+    return (opening ??= Promise.resolve().then(() => {
+      const runtime = new RuntimeConfig(ctx, ctx.config.get());
+      const registry = new Registry(ctx, runtime);
+      registry.changed = () => ctx.config.invalidate();
+      return {
+        runtime,
+        registry,
+        tools: tools(ctx, registry),
+        config: createConfigExtension(ctx, runtime, registry),
+      };
+    }).catch((error) => {
+      opening = undefined;
+      throw error;
+    }));
+  }
+
+  function bind<T extends object>(keys: readonly (keyof T & string)[], select: (state: State) => T) {
+    return Object.fromEntries(
+      keys.map((key) => [
+        key,
+        async (...args: unknown[]) => {
+          const provider = select(await ready());
+          return Reflect.apply(provider[key] as Function, provider, args);
+        },
+      ]),
+    );
+  }
+
+  const config: ConfigExtension = {
+    validate(values: ConfigRecord) {
+      validateConfig(values);
+    },
+    async describe(query: ConfigQuery) {
+      return (await ready()).config.describe?.(query) ?? {};
+    },
+    async action(invocation: ConfigInvocation) {
+      return (await ready()).config.action?.(invocation);
+    },
+  };
+
+  const plugin: PluginDefinition = {
+    config,
+    scopes: {
+      "tools@1": bind<ToolsScopeProvider>(
+        ["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"],
+        (state) => state.tools.scope,
+      ),
+    },
+    init(ctx) {
+      context = ctx;
+      unsubscribe = ctx.config.onChange(async (next) => {
+        const state = await ready();
+        await state.runtime.reconcile(next);
+        await state.registry.reconcile();
+      });
+    },
+    async unload() {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      const state = await opening?.catch(() => undefined);
+      opening = undefined;
+      context = undefined;
+      await state?.tools.close();
+    },
+  };
+  return plugin;
 }
 
-// Core binds method descriptors before init, so resolve the live provider on each call.
-function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: State) => T) {
-  return Object.fromEntries(
-    keys.map((key) => [
-      key,
-      async (...args: unknown[]) => {
-        const provider = select(await ready());
-        return Reflect.apply(provider[key] as Function, provider, args);
-      },
-    ]),
-  );
-}
-
-export default {
-  scopes: {
-    "tools@1": bind<ToolsScopeProvider>(
-      ["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"],
-      (s) => s.tools.scope,
-    ),
-    "settings@1": bind<SettingsScopeProvider>(
-      ["open", "refresh", "change", "save", "discard", "action", "close"],
-      (s) => s.settings.scope,
-    ),
-  },
-  editableFields: { ...SETTINGS_EDITABLE_FIELDS, ...TOOLS_EDITABLE_FIELDS },
-  eventSchemas: SETTINGS_EVENT_SCHEMAS,
-  init(ctx) { context = ctx; },
-  async run({ args }) {
-    if (args.length !== 1 || args[0] !== "migrate-secrets") {
-      console.error("Usage: windline plugin mcp migrate-secrets");
-      return 2;
-    }
-    const { store } = await ready();
-    console.log("Migrated credentials:", await store.change(() => store.entries, true));
-    return 0;
-  },
-  async unload() {
-    context = undefined;
-    const state = await opening?.catch(() => undefined);
-    opening = undefined;
-    state?.settings.dispose();
-    await state?.tools.close();
-  },
-} satisfies PluginDefinition;
+export default createMcpPlugin();

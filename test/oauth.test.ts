@@ -1,17 +1,15 @@
-import type { PluginContext } from "@windline/sdk";
-import { Store } from "../src/config";
-import { vault } from "./vault";
 import { test, expect } from "bun:test";
 import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { configActionIds } from "../src/config-details";
 import { caller, fixture, rpc } from "./helpers";
+import { vault } from "./vault";
 
-test("OAuth challenge, dynamic registration, state, PKCE, token persistence, refresh and logout", async () => {
+test("OAuth status, sign in/out, callback action and credentials in secret@1", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
   const secrets = vault();
-  const ctx = { dataDir: tmp.path, scopes: secrets.scopes } as PluginContext;
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = probe.port!;
   await probe.stop(true);
@@ -61,30 +59,30 @@ test("OAuth challenge, dynamic registration, state, PKCE, token persistence, ref
       return new Response(null, { status: 404 });
     },
   });
+
+  const config = { kind: "oauth", url: server.url.origin + "/mcp", port };
   {
-    await using app = fixture(tmp.path, await Store.open(ctx));
-    expect(
-      (
-        await app.edit({
-          "new.name": "protected",
-          "new.kind": "oauth",
-          "new.url": server.url.origin + "/mcp",
-          "new.port": port,
-        })
-      ).ok,
-    ).toBeTrue();
-    await app.action("connect-protected");
-    await app.tools.listTools(caller);
-    const login = app.registry.servers.get("protected")!.login!;
-    expect(login.link).toBeDefined();
-    const link = new URL(login.link!);
+    await using app = fixture(tmp.path, {}, secrets);
+    await app.editServers({ protected: config });
+    const initial = await app.describe();
+    expect(initial.actions).toContainEqual(expect.objectContaining({ id: configActionIds.reconnect("protected"), title: "Sign in" }));
+
+    await app.action(configActionIds.reconnect("protected"));
+    const pending = await app.describe();
+    const link = new URL(pending.displays!.find((display) => display.title === "protected authorization")!.href!);
     const redirect = link.searchParams.get("redirect_uri")!;
     expect(redirect).toBe(`http://127.0.0.1:${port}/callback`);
     expect(link.searchParams.get("code_challenge_method")).toBe("S256");
-    expect((await fetch(redirect + "?code=bad&state=wrong")).status).toBe(400);
+    expect(pending.actions).toContainEqual(expect.objectContaining({
+      id: configActionIds.callback("protected"),
+      input: expect.objectContaining({ properties: { url: expect.objectContaining({ writeOnly: true }) } }),
+    }));
+
+    const invalid = redirect + "?code=bad&state=wrong";
+    await expect(app.action(configActionIds.callback("protected"), { url: invalid })).rejects.toThrow();
     expect(grants).toHaveLength(0);
-    const response = await fetch(redirect + "?code=valid&state=" + link.searchParams.get("state"));
-    expect(response.status).toBe(200);
+    const callback = redirect + "?code=valid&state=" + link.searchParams.get("state");
+    await app.action(configActionIds.callback("protected"), { url: callback });
     expect(registered).toBe(1);
     expect(grants[0].get("code")).toBe("valid");
     expect(grants[0].get("resource")).toBe(server.url.origin + "/mcp");
@@ -92,31 +90,37 @@ test("OAuth challenge, dynamic registration, state, PKCE, token persistence, ref
       link.searchParams.get("code_challenge")!,
     );
     expect(await app.tools.listTools(caller)).toHaveLength(1);
-    expect(JSON.stringify(await app.open())).not.toContain("refresh-private");
+    expect(JSON.stringify(app.config.get())).not.toContain("refresh-private");
+    expect(JSON.stringify(await app.describe())).not.toContain("refresh-private");
   }
-  expect(await Bun.file(join(tmp.path, "settings.json")).text()).not.toContain("refresh-private");
-  expect([...secrets.values.values()].join("")).toContain("refresh-private");
-  expired = true;
-  await using app = fixture(tmp.path, await Store.open(ctx));
-  expect(await app.tools.listTools(caller)).toHaveLength(1);
-  expect(grants[1].get("refresh_token")).toBe("refresh-private");
-  expect(registered).toBe(1);
-  expect([...secrets.values.values()].join("")).toContain("renewed");
-  await app.action("forget-protected");
-  expect(secrets.values.size).toBe(0);
-  expect(await app.tools.listTools(caller)).toEqual([]);
-  expect(await Bun.file(join(tmp.path, "settings.json")).text()).not.toContain("refresh-private");
 
-  expect((await app.edit({ "protected.clientId": "public-client" })).ok).toBeTrue();
-  await app.action("connect-protected");
-  await app.tools.listTools(caller);
-  const link = new URL(app.registry.servers.get("protected")!.login!.link!);
-  expect(link.searchParams.get("client_id")).toBe("public-client");
-  expect(registered).toBe(1);
-  const callback = link.searchParams.get("redirect_uri") + "?code=remote&state=" + link.searchParams.get("state");
-  const saved = await app.edit({ "protected.callback": callback });
-  expect(saved.ok).toBeTrue();
-  expect(JSON.stringify(saved)).not.toContain("code=remote");
-  expect(grants.at(-1)?.get("code")).toBe("remote");
-  expect(await app.tools.listTools(caller)).toHaveLength(1);
+  expect([...secrets.values.values()].join("\n")).toContain("refresh-private");
+  expired = true;
+  {
+    await using app = fixture(tmp.path, { servers: { protected: config } }, secrets);
+    expect(await app.tools.listTools(caller)).toHaveLength(1);
+    expect(grants.at(-1)?.get("refresh_token")).toBe("refresh-private");
+    expect(registered).toBe(1);
+    expect([...secrets.values.values()].join("\n")).toContain("renewed");
+    expect((await app.describe()).actions).toContainEqual(
+      expect.objectContaining({ id: configActionIds.signOut("protected"), title: "Sign out" }),
+    );
+    await app.action(configActionIds.signOut("protected"));
+    expect(secrets.values.size).toBe(0);
+    expect(await app.tools.listTools(caller)).toEqual([]);
+    expect((await app.describe()).actions).not.toContainEqual(expect.objectContaining({ id: configActionIds.signOut("protected") }));
+  }
+
+  {
+    await using app = fixture(tmp.path, {}, secrets);
+    await app.editServers({ protected: { ...config, clientId: "public-client" } });
+    await app.action(configActionIds.reconnect("protected"));
+    const link = new URL((await app.describe()).displays!.find((display) => display.title === "protected authorization")!.href!);
+    expect(link.searchParams.get("client_id")).toBe("public-client");
+    expect(registered).toBe(1);
+    const callback = link.searchParams.get("redirect_uri") + "?code=remote&state=" + link.searchParams.get("state");
+    await app.action(configActionIds.callback("protected"), { url: callback });
+    await app.tools.listTools(caller);
+    expect(grants.at(-1)?.get("code")).toBe("remote");
+  }
 });

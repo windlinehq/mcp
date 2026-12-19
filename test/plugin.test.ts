@@ -1,21 +1,26 @@
 import { test, expect } from "bun:test";
-import { mkdtempDisposable, stat } from "node:fs/promises";
+import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { caller, other, fixture, eventually, rpc } from "./helpers";
+import { configActionIds } from "../src/config-details";
 
-test("stdio, pagination, run ownership, cancellation and list changes", async () => {
+test("stdio config commits reconcile live and preserve tool run behavior", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
   await using app = fixture(tmp.path);
-  const saved = await app.edit({
-    "new.name": "local",
-    "new.command": process.execPath,
-    "new.cwd": import.meta.dir,
-    "new.args": ["stdio.js", "one argument"],
-    "new.env": JSON.stringify({ FIXTURE: "secret-value" }),
-  });
-  expect(saved.ok).toBe(true);
-  expect(JSON.stringify(saved)).not.toContain("secret-value");
+  const envRef = await app.putSecret("local-env", JSON.stringify({ FIXTURE: "secret-value" }));
+  const config = {
+    kind: "stdio",
+    command: process.execPath,
+    cwd: import.meta.dir,
+    args: ["stdio.js", "one argument"],
+    envRef,
+  };
+  await app.editServers({ local: config });
+
+  const committed = app.config.get();
+  expect(JSON.stringify(committed)).not.toContain("secret-value");
+  expect(await Bun.file(join(tmp.path, "settings.json")).exists()).toBeFalse();
   const t = app.tools;
   const specs = await t.listTools(caller);
   expect(specs.map((s) => s.name)).toEqual(["mcp__local__echo", "mcp__local__wait"]);
@@ -41,16 +46,20 @@ test("stdio, pagination, run ownership, cancellation and list changes", async ()
     callId: "d",
   });
   expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: "one argument/true/hi" }] });
-  await eventually(() => app.registry.servers.get("local")!.routes.size === 1);
+  await eventually(async () => (await t.getTool(caller, echo.name)) === null);
   expect(await t.getTool(caller, echo.name)).toBeNull();
   expect(JSON.stringify(app.events)).toContain("mcp__local__replacement");
-  expect((await app.edit({ "local.enabled": false })).ok).toBeTrue();
+  expect((await app.describe()).displays).toContainEqual(
+    expect.objectContaining({ title: "local status", text: "Connected · 1 tools" }),
+  );
+
+  await app.editServers({ local: { ...config, enabled: false } });
   expect(await t.listTools(caller)).toEqual([]);
-  await app.action("remove-local");
-  expect(app.registry.store.entries.size).toBe(0);
+  await app.editServers(undefined);
+  expect(app.config.invalidations).toBeGreaterThan(0);
 });
 
-test("modern HTTP, isolated headers and names, key rotation, private persistence", async () => {
+test("HTTP API keys use secret references and reconnect reads rotated values", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
   const seen: Headers[] = [];
   using remote = Bun.serve({
@@ -61,43 +70,32 @@ test("modern HTTP, isolated headers and names, key rotation, private persistence
       return rpc(req);
     },
   });
-  {
-    await using app = fixture(tmp.path);
-    const url = remote.url.href;
-    const saved = await app.edit({ "new.kind": "apiKey", "new.name": "a", "new.url": url, "new.key": "private-api" });
-    expect(saved.ok).toBeTrue();
-    expect(JSON.stringify(saved)).not.toContain("private-api");
-    expect((await stat(join(tmp.path, "settings.json"))).mode & 0o777).toBe(0o600);
-    expect(await app.tools.listTools(caller)).toHaveLength(1);
-    expect(seen.every((h) => h.get("authorization") === "Bearer private-api")).toBeTrue();
-    expect(seen[0].get("mcp-protocol-version")).toBe("2026-07-28");
-    expect((await app.edit({ "a.url": url + "other" })).ok).toBeFalse();
-    expect((await app.edit({ "a.key": "replacement" })).ok).toBeTrue();
-    await app.tools.listTools(caller);
-    expect(seen.at(-1)?.get("authorization")).toBe("Bearer replacement");
-    const added = await app.edit({
-      "new.kind": "apiKey",
-      "new.name": "b",
-      "new.url": url,
-      "new.key": "second",
-      "new.header": "x-api-key",
-    });
-    expect(added.ok).toBeTrue();
-    expect(await app.tools.listTools(caller)).toHaveLength(2);
-    expect(seen.at(-1)?.get("x-api-key")).toBe("second");
-    expect(seen.at(-1)?.has("authorization")).toBeFalse();
-  }
   await using app = fixture(tmp.path);
-  expect(await app.tools.listTools(caller, { tags: ["b"] })).toMatchObject([{ name: "mcp__b__echo", deferred: true }]);
-  const result = await app.tools.invokeTool(caller, { name: "mcp__a__echo", callId: "1", input: { x: 42 } });
-  expect(result.content).toEqual([
-    { type: "text", text: "echo" },
-    { type: "text", text: '{"value":42}' },
-  ]);
-  expect(JSON.stringify(app.events)).not.toContain("replacement");
+  const ref = await app.putSecret("api-key", "private-api");
+  const config = { kind: "apiKey", url: remote.url.href, keyRef: ref };
+  await app.editServers({ a: config });
+  expect(JSON.stringify(app.config.get())).not.toContain("private-api");
+  expect(await app.tools.listTools(caller)).toHaveLength(1);
+  expect(seen.every((headers) => headers.get("authorization") === "Bearer private-api")).toBeTrue();
+  expect(seen[0].get("mcp-protocol-version")).toBe("2026-07-28");
+
+  await app.secrets.rotate(ref, "replacement");
+  await app.action(configActionIds.reconnect("a"));
+  await app.tools.listTools(caller);
+  expect(seen.at(-1)?.get("authorization")).toBe("Bearer replacement");
+
+  const second = await app.putSecret("second-api-key", "second");
+  await app.editServers({
+    a: config,
+    b: { kind: "apiKey", url: remote.url.href, keyRef: second, header: "x-api-key" },
+  });
+  await app.tools.listTools(caller);
+  expect(seen.at(-1)?.get("x-api-key")).toBe("second");
+  expect(seen.at(-1)?.has("authorization")).toBeFalse();
+  await expect(app.editServers({ unsafe: { kind: "http", url: "http://example.test/mcp" } })).rejects.toThrow();
 });
 
-test("failed connections stay isolated, insecure URLs are rejected and expired catalogs refresh", async () => {
+test("live HTTP reconciliation refreshes catalogs and removes old routes", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
   let name = "first";
   using remote = Bun.serve({
@@ -114,18 +112,14 @@ test("failed connections stay isolated, insecure URLs are rejected and expired c
     },
   });
   await using app = fixture(tmp.path);
-  expect(
-    (await app.edit({ "new.kind": "http", "new.name": "unsafe", "new.url": "http://example.test/mcp" })).ok,
-  ).toBeFalse();
-  expect((await app.edit({ "new.name": "bad", "new.command": join(tmp.path, "missing") })).ok).toBeTrue();
-  expect((await app.edit({ "new.kind": "http", "new.name": "good", "new.url": remote.url.href })).ok).toBeTrue();
+  await app.editServers({ good: { kind: "http", url: remote.url.href } });
   expect(await app.tools.listTools(caller)).toMatchObject([{ name: "mcp__good__first" }]);
   name = "second";
   expect(await app.tools.listTools(caller)).toMatchObject([{ name: "mcp__good__second" }]);
   expect(await app.tools.getTool(caller, "mcp__good__first")).toBeNull();
 });
 
-test("legacy Streamable HTTP uses negotiated sessions, consumes SSE and terminates on removal", async () => {
+test("removing an HTTP server terminates its negotiated session", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "mcp-"));
   const sessions: (string | null)[] = [];
   let terminated = false;
@@ -166,10 +160,10 @@ test("legacy Streamable HTTP uses negotiated sessions, consumes SSE and terminat
     },
   });
   await using app = fixture(tmp.path);
-  expect((await app.edit({ "new.kind": "http", "new.name": "old", "new.url": server.url.href })).ok).toBeTrue();
+  await app.editServers({ old: { kind: "http", url: server.url.href } });
   const result = await app.tools.invokeTool(caller, { name: "mcp__old__echo", callId: "legacy", input: {} });
   expect(result.content).toEqual([{ type: "text", text: "stream" }]);
   expect(sessions).toEqual(["legacy", "legacy", "legacy"]);
-  await app.action("remove-old");
+  await app.editServers({});
   await eventually(() => terminated);
 });

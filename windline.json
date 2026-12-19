@@ -1,0 +1,20 @@
+{
+  "name": "windline-mcp",
+  "shortname": "mcp",
+  "displayName": "MCP Servers",
+  "icon": { "path": "src/icon.svg", "monochrome": true },
+  "entry": "src/index.ts",
+  "provides": ["settings@1", "tools@1"],
+  "permissions": [
+    "settings.providers.windline-mcp.read",
+    "settings.providers.windline-mcp.write",
+    "settings.providers.windline-mcp.action.*"
+  ],
+  "config": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 3600000 }
+    }
+  }
+}

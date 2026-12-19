@@ -1,0 +1,320 @@
+import {
+  auth,
+  Client,
+  StreamableHTTPClientTransport,
+  type Tool,
+  type CallToolResult,
+  type JsonSchemaType,
+  SdkHttpError,
+} from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
+import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
+import type { PluginContext, ToolResult, ToolSpec } from "@windline/sdk";
+import { Store, type Config } from "./config";
+import { Login, boundedFetch } from "./oauth";
+
+function describe(provider: string, server: string, tool: Tool): ToolSpec {
+  const prefix = `mcp__${server}__`;
+  const safe = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const suffix =
+    safe === tool.name && prefix.length + safe.length <= 64
+      ? safe
+      : safe.slice(0, 51 - prefix.length) + "_" + createHash("sha256").update(tool.name).digest("hex").slice(0, 12);
+  return {
+    name: prefix + suffix,
+    provider,
+    deferred: true,
+    tags: ["mcp", server],
+    description: `[${server}] ${tool.description || tool.title || tool.name}`,
+    inputSchema: tool.inputSchema,
+    ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+    metadata: { server, tool: tool.name },
+  };
+}
+
+export function convert(result: CallToolResult): ToolResult {
+  const output: ToolResult = { content: [] };
+  if (result.isError) Object.assign(output, { isError: true, errorCode: "TOOL_EXECUTION_ERROR" });
+  for (const part of result.content) {
+    if (part.type === "text") output.content.push({ type: "text", text: part.text });
+    else if (part.type === "image") output.content.push({ type: "image", data: part.data, mimeType: part.mimeType });
+    else if (part.type === "resource_link")
+      output.content.push({
+        type: "resource",
+        uri: part.uri,
+        mimeType: part.mimeType,
+        text: part.description ?? part.name,
+      });
+    else if (part.type === "resource" && "text" in part.resource) {
+      const { uri, text, mimeType } = part.resource;
+      output.content.push({ type: "resource", uri, text, mimeType });
+    } else if (part.type === "resource" || part.type === "audio") {
+      const mimeType = part.type === "audio" ? part.mimeType : (part.resource.mimeType ?? "application/octet-stream");
+      const data = part.type === "audio" ? part.data : "blob" in part.resource ? part.resource.blob : "";
+      const name = "mcp-" + (output.content.length + 1);
+      (output.attachments ??= []).push({ name, data, mimeType });
+      output.content.push({ type: "text", text: part.type === "audio" ? name : part.resource.uri });
+    }
+  }
+  if (result.structuredContent !== undefined) {
+    const text = JSON.stringify(result.structuredContent);
+    if (!output.content.some((part) => part.type === "text" && part.text === text))
+      output.content.push({ type: "text", text });
+  }
+  return output;
+}
+
+type Route = { spec: ToolSpec; tool: Tool; client: Client; valid(input: unknown): boolean };
+
+function inputValidator(tool: Tool) {
+  // Compile lazily and isolate schema IDs between unrelated servers and tools.
+  let validate: ReturnType<AjvJsonSchemaValidator["getValidator"]> | undefined;
+  return (input: unknown) => {
+    validate ??= new AjvJsonSchemaValidator().getValidator(tool.inputSchema as JsonSchemaType);
+    return validate(input).valid;
+  };
+}
+
+export class Server {
+  routes = new Map<string, Route>();
+  private client?: Client;
+  private http?: StreamableHTTPClientTransport;
+  private pending?: Promise<void>;
+  private lifetime = new AbortController();
+  private retryAt = 0;
+  login?: Login;
+  status = "Waiting for discovery";
+  constructor(
+    readonly config: Config,
+    private registry: Registry,
+  ) {
+    if (config.kind === "oauth") {
+      const store = registry.store;
+      this.login = new Login(
+        config,
+        store.entries.get(config.name)?.credentials ?? {},
+        (credentials) => {
+          if (this.lifetime.signal.aborted) throw new Error("Server removed.");
+          store.save(new Map(store.entries).set(config.name, { config, credentials }));
+        },
+        (state) => {
+          if (state === "success") {
+            registry.replace(config.name);
+            return;
+          }
+          this.status = state === "pending" ? "Open the sign-in link below." : "Sign-in expired or failed. Try again.";
+          this.publish([]);
+        },
+      );
+      if (!this.login.tokens()) this.status = "Sign in to connect.";
+    }
+  }
+
+  private publish(tools: Tool[]) {
+    const previous = this.routes;
+    const routes = new Map<string, Route>();
+    const duplicates = new Set<string>();
+    if (this.client)
+      for (const tool of tools) {
+        const spec = describe(this.registry.context.name, this.config.name, tool);
+        if (routes.has(spec.name)) duplicates.add(spec.name);
+        routes.set(spec.name, { spec, tool, client: this.client, valid: inputValidator(tool) });
+      }
+    for (const name of duplicates) routes.delete(name);
+    this.routes = routes;
+    this.registry.changed();
+    if (!routes.size && !previous.size) return;
+    const added = [...routes.keys()].filter((name) => !previous.has(name));
+    const removed = [...previous.keys()].filter((name) => !routes.has(name));
+    const context = this.registry.context;
+    void context
+      .emit(
+        "tools@1",
+        "ToolsChanged",
+        {
+          provider: context.name,
+          added,
+          removed,
+          reason: added.length ? "added" : removed.length ? "removed" : "updated",
+        },
+        undefined,
+        { editableFields: [] },
+      )
+      .catch(() => {});
+  }
+
+  private async refresh(client: Client) {
+    try {
+      // Let the SDK apply the server's cache scope and TTL on modern connections.
+      const { tools } = await client.listTools(undefined, { signal: this.lifetime.signal, timeout: 15000 });
+      if (this.client !== client || this.login?.link) return;
+      if (
+        this.status === "Connected" &&
+        isDeepStrictEqual(
+          tools,
+          [...this.routes.values()].map((r) => r.tool),
+        )
+      )
+        return;
+      this.status = "Connected";
+      this.publish(tools);
+    } catch {
+      if (this.client !== client || this.login?.link) return;
+      this.client = undefined;
+      this.status = "Could not refresh tools. Reconnect to retry.";
+      this.retryAt = Date.now() + 15000;
+      this.publish([]);
+      await client.close().catch(() => {});
+    }
+  }
+
+  ensure(interactive = false, refresh = false) {
+    if (this.pending) return this.pending;
+    if (
+      this.lifetime.signal.aborted ||
+      Date.now() < this.retryAt ||
+      this.login?.link ||
+      this.login?.exchanging ||
+      (this.login && !this.login.tokens() && !interactive)
+    )
+      return;
+    if (this.client && (!refresh || this.client.getProtocolEra() !== "modern")) return;
+    this.pending = (this.client ? this.refresh(this.client) : this.connect()).finally(() => {
+      this.pending = undefined;
+    });
+    return this.pending;
+  }
+
+  private async connect() {
+    const config = this.config;
+    this.status = "Connecting…";
+    const client = (this.client = new Client(
+      { name: "windline-mcp", version: "0.1.0" },
+      {
+        versionNegotiation: { mode: "auto", probe: { timeoutMs: 10000 } },
+        logger: {},
+        listChanged: {
+          tools: {
+            onChanged: (error, tools) => {
+              if (this.client !== client || this.login?.link) return;
+              this.status = error ? "Could not refresh tools. Reconnect to retry." : "Connected";
+              this.publish(tools ?? []);
+            },
+          },
+        },
+      },
+    ));
+    client.onclose = () => {
+      if (this.client !== client) return;
+      this.client = undefined;
+      if (!this.login?.link) this.status = "Disconnected";
+      this.publish([]);
+    };
+    try {
+      const transport =
+        config.kind === "stdio"
+          ? new StdioClientTransport({ ...config, stderr: "ignore" })
+          : new StreamableHTTPClientTransport(new URL(config.url), {
+              authProvider: this.login,
+              requestInit: {
+                redirect: "error",
+                headers:
+                  config.kind === "apiKey"
+                    ? {
+                        [config.header]:
+                          config.header.toLowerCase() === "authorization" ? "Bearer " + config.key : config.key,
+                      }
+                    : {},
+              },
+              fetch: (input, init) => {
+                const url = new URL(input instanceof Request ? input.url : input);
+                if (init?.method === "DELETE") return fetch(input, { ...init, signal: AbortSignal.timeout(1500) });
+                return url.href === new URL(config.url).href ? fetch(input, init) : boundedFetch(input, init);
+              },
+            });
+      this.http = transport instanceof StreamableHTTPClientTransport ? transport : undefined;
+      const options = { signal: this.lifetime.signal, timeout: 15000 };
+      await client.connect(transport, options);
+      if (this.login && !this.login.tokens()) {
+        // Some endpoints allow anonymous discovery and only challenge on call.
+        await auth(this.login, { serverUrl: this.login.config.url, fetchFn: boundedFetch });
+        if (this.login.link) throw new Error("Sign-in required.");
+      }
+      await this.refresh(client);
+    } catch (error) {
+      if (this.lifetime.signal.aborted) return;
+      this.client = undefined;
+      if (!this.login?.link) {
+        this.retryAt = Date.now() + 15000;
+        this.status =
+          config.kind === "stdio"
+            ? "Cannot connect. Check the command, arguments and working directory."
+            : config.kind === "oauth"
+              ? "Cannot connect. Check OAuth registration, URL and callback port."
+              : `Cannot connect${error instanceof SdkHttpError ? " (HTTP " + error.status + ")" : ""}. Check the URL and credentials.`;
+      }
+      this.publish([]);
+      await client.close().catch(() => {});
+    }
+  }
+
+  async close() {
+    this.lifetime.abort();
+    this.login?.close();
+    const client = this.client;
+    this.client = undefined;
+    this.publish([]);
+    if (client) await this.http?.terminateSession().catch(() => {});
+    await client?.close().catch(() => {});
+    await this.pending;
+  }
+}
+
+export class Registry {
+  readonly servers = new Map<string, Server>();
+  changed = () => {};
+  private closing = new Set<Promise<void>>();
+
+  constructor(
+    readonly context: PluginContext,
+    readonly store: Store,
+  ) {
+    for (const { config } of store.entries.values()) {
+      if (config.enabled) this.servers.set(config.name, new Server(config, this));
+    }
+  }
+
+  replace(name: string, interactive = false) {
+    const old = this.servers.get(name);
+    this.servers.delete(name);
+    if (old) {
+      const closing = old.close().finally(() => this.closing.delete(closing));
+      this.closing.add(closing);
+    }
+    const config = this.store.entries.get(name)?.config;
+    if (config?.enabled) {
+      const server = new Server(config, this);
+      this.servers.set(name, server);
+      void server.ensure(interactive);
+    }
+  }
+
+  async list() {
+    await Promise.all([...this.servers.values()].map((server) => server.ensure(false, true)));
+    return [...this.servers.values()].flatMap((server) => [...server.routes.values()].map((route) => route.spec));
+  }
+
+  async find(name: string) {
+    const server = this.servers.get(/^mcp__([a-zA-Z0-9-]+)__/.exec(name)?.[1] ?? "");
+    await server?.ensure();
+    return server?.routes.get(name);
+  }
+
+  async close() {
+    this.changed = () => {};
+    await Promise.all([...this.closing, ...[...this.servers.values()].map((server) => server.close())]);
+    this.servers.clear();
+  }
+}

@@ -12,6 +12,64 @@ function failure(errorCode: NonNullable<ToolResult["errorCode"]>, text: string, 
   return { content: [{ type: "text", text }], isError: true, errorCode, ...(cancelled && { cancelled }) };
 }
 
+function sanitizeJsonValue(raw: unknown, key: string, seen: Set<object>): unknown {
+  let value = raw;
+  if (value !== null && typeof value === "object") {
+    const toJSON = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === "function") value = toJSON.call(value, key);
+  }
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === "string" || kind === "boolean") return value;
+  if (kind === "number") return Number.isFinite(value as number) ? (Object.is(value, -0) ? 0 : value) : null;
+  if (kind === "undefined" || kind === "function" || kind === "symbol") return undefined;
+  if (kind === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+
+  const obj = value as object;
+  if (obj instanceof String) return obj.valueOf();
+  if (obj instanceof Number) {
+    const num = obj.valueOf();
+    return Number.isFinite(num) ? (Object.is(num, -0) ? 0 : num) : null;
+  }
+  if (obj instanceof Boolean) return obj.valueOf();
+
+  if (seen.has(obj)) throw new TypeError("Converting circular structure to JSON");
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const len = obj.length;
+      const out = new Array<unknown>(len);
+      for (let i = 0; i < len; i++) {
+        const sanitized = sanitizeJsonValue(obj[i], String(i), seen);
+        out[i] = sanitized === undefined ? null : sanitized;
+      }
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(obj)) {
+      const sanitized = sanitizeJsonValue((obj as Record<string, unknown>)[k], k, seen);
+      if (sanitized !== undefined) {
+        if (k === "__proto__") {
+          Object.defineProperty(out, k, { value: sanitized, enumerable: true, writable: true, configurable: true });
+        } else {
+          out[k] = sanitized;
+        }
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+function cloneToolResult(result: ToolResult): ToolResult {
+  return {
+    ...result,
+    content: result.content.map((part) => ({ ...part })),
+    ...(result.attachments ? { attachments: result.attachments.map((att) => ({ ...att })) } : {}),
+  };
+}
+
 type Active = { controller: AbortController; done: Promise<void> };
 
 export function tools(context: PluginContext, registry: Registry) {
@@ -42,8 +100,9 @@ export function tools(context: PluginContext, registry: Registry) {
     }
     let input: Record<string, unknown>;
     try {
-      input = JSON.parse(JSON.stringify(request.input));
-      if (!input || Array.isArray(input) || typeof input !== "object") throw new Error();
+      const sanitized = sanitizeJsonValue(request.input, "", new Set());
+      if (!sanitized || Array.isArray(sanitized) || typeof sanitized !== "object") throw new Error();
+      input = sanitized as Record<string, unknown>;
     } catch {
       return invalid("Expected a JSON object.");
     }
@@ -108,7 +167,7 @@ export function tools(context: PluginContext, registry: Registry) {
       signal.removeEventListener("abort", abort);
       record.status = result.cancelled ? "aborted" : result.isError ? "failed" : "completed";
       record.errorCode = result.errorCode;
-      record.result = structuredClone(result);
+      record.result = cloneToolResult(result);
       record.updatedAt = record.finishedAt = new Date().toISOString();
       return result;
     } finally {

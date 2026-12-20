@@ -41,10 +41,19 @@ function statusText(registry: Registry, name: string, config: ServerConfig) {
   return { text: server.status, tone: "neutral" as const };
 }
 
-function committedConfig(context: PluginContext, runtime: RuntimeConfig, name: string, candidate: ServerConfig) {
-  const committed = parseConfig(context.config.get()).servers.get(name);
+function isCommittedServer(
+  committedServers: ReadonlyMap<string, ServerConfig>,
+  runtime: RuntimeConfig,
+  name: string,
+  candidate: ServerConfig,
+) {
+  const committed = committedServers.get(name);
   const active = runtime.get(name);
   return !!committed && !!active && isDeepStrictEqual(candidate, committed) && isDeepStrictEqual(candidate, active);
+}
+
+function committedConfig(context: PluginContext, runtime: RuntimeConfig, name: string, candidate: ServerConfig) {
+  return isCommittedServer(parseConfig(context.config.get()).servers, runtime, name, candidate);
 }
 
 export function createConfigExtension(
@@ -66,10 +75,24 @@ export function createConfigExtension(
         return {};
       }
 
+      const committedServers = parseConfig(context.config.get()).servers;
+      const entries = [...servers].map(([name, config]) => ({
+        name,
+        config,
+        isCommitted: isCommittedServer(committedServers, runtime, name, config),
+      }));
+      const credentialFlags = await Promise.all(
+        entries.map((entry) =>
+          entry.isCommitted && entry.config.kind === "oauth"
+            ? runtime.hasOAuthCredentials(entry.name, entry.config).catch(() => false)
+            : Promise.resolve(false),
+        ),
+      );
+
       const displays: Array<NonNullable<ConfigDetails["displays"]>[number]> = [];
       const actions: ConfigAction[] = [];
-      for (const [name, config] of servers) {
-        const isCommitted = committedConfig(context, runtime, name, config);
+      for (let i = 0; i < entries.length; i++) {
+        const { name, config, isCommitted } = entries[i]!;
         const status = isCommitted
           ? statusText(registry, name, config)
           : { text: "Unsaved changes", tone: "neutral" as const };
@@ -82,9 +105,7 @@ export function createConfigExtension(
 
         if (!isCommitted) continue;
         const server = registry.servers.get(name);
-        const hasCredentials = config.kind === "oauth"
-          ? await runtime.hasOAuthCredentials(name, config).catch(() => false)
-          : false;
+        const hasCredentials = credentialFlags[i]!;
         const reconnect = configActionIds.reconnect(name);
         if (config.enabled && actionAllowed(context, query.userId, reconnect)) {
           const needsSignIn = config.kind === "oauth" && !hasCredentials;

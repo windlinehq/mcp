@@ -70,17 +70,37 @@ export function convert(result: CallToolResult): ToolResult {
 
 type Route = { spec: ToolSpec; tool: Tool; client: Client; valid(input: unknown): boolean };
 
+const sharedValidator = new AjvJsonSchemaValidator();
+
+function hasSchemaId(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) if (hasSchemaId(value[i])) return true;
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.$id === "string" || typeof obj.id === "string") return true;
+  for (const key of Object.keys(obj)) {
+    if (hasSchemaId(obj[key])) return true;
+  }
+  return false;
+}
+
 function inputValidator(tool: Tool) {
-  // Compile lazily and isolate schema IDs between unrelated servers and tools.
+  // Compile lazily; share Ajv instance unless the schema defines $id/id.
   let validate: ReturnType<AjvJsonSchemaValidator["getValidator"]> | undefined;
   return (input: unknown) => {
-    validate ??= new AjvJsonSchemaValidator().getValidator(tool.inputSchema as JsonSchemaType);
+    if (!validate) {
+      const validator = hasSchemaId(tool.inputSchema) ? new AjvJsonSchemaValidator() : sharedValidator;
+      validate = validator.getValidator(tool.inputSchema as JsonSchemaType);
+    }
     return validate(input).valid;
   };
 }
 
 export class Server {
   routes = new Map<string, Route>();
+  private lastTools?: Tool[];
   private client?: Client;
   private http?: StreamableHTTPClientTransport;
   private pending?: Promise<void>;
@@ -115,11 +135,20 @@ export class Server {
     const previous = this.routes;
     const routes = new Map<string, Route>();
     const duplicates = new Set<string>();
+    this.lastTools = this.client ? tools : undefined;
     if (this.client)
       for (const tool of tools) {
         const spec = describe(this.registry.context.name, this.name, tool);
-        if (routes.has(spec.name)) duplicates.add(spec.name);
-        routes.set(spec.name, { spec, tool, client: this.client, valid: inputValidator(tool) });
+        if (routes.has(spec.name)) {
+          duplicates.add(spec.name);
+          continue;
+        }
+        const prev = previous.get(spec.name);
+        if (prev && prev.client === this.client && isDeepStrictEqual(prev.tool, tool)) {
+          routes.set(spec.name, prev);
+        } else {
+          routes.set(spec.name, { spec, tool, client: this.client, valid: inputValidator(tool) });
+        }
       }
     for (const name of duplicates) routes.delete(name);
     this.routes = routes;
@@ -151,10 +180,8 @@ export class Server {
       if (this.client !== client || this.login?.link) return;
       if (
         this.status === "Connected" &&
-        isDeepStrictEqual(
-          tools,
-          [...this.routes.values()].map((r) => r.tool),
-        )
+        this.lastTools !== undefined &&
+        (tools === this.lastTools || isDeepStrictEqual(tools, this.lastTools))
       )
         return;
       this.status = "Connected";
@@ -220,6 +247,8 @@ export class Server {
       this.publish([]);
     };
     try {
+      const targetUrl = config.kind === "stdio" ? undefined : new URL(config.url);
+      const targetHref = targetUrl?.href;
       const transport =
         config.kind === "stdio"
           ? new StdioClientTransport({
@@ -229,7 +258,7 @@ export class Server {
               ...(config.envRef ? { env: await readEnvironment(this.registry.context, config.envRef) } : {}),
               stderr: "ignore",
             })
-          : new StreamableHTTPClientTransport(new URL(config.url), {
+          : new StreamableHTTPClientTransport(targetUrl!, {
               authProvider: this.login,
               requestInit: {
                 redirect: "error",
@@ -240,9 +269,10 @@ export class Server {
                   : {},
               },
               fetch: (input, init) => {
-                const url = new URL(input instanceof Request ? input.url : input);
                 if (init?.method === "DELETE") return fetch(input, { ...init, signal: AbortSignal.timeout(1500) });
-                return url.href === new URL(config.url).href ? fetch(input, init) : boundedFetch(input, init);
+                const rawUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+                const href = rawUrl === targetHref ? rawUrl : new URL(rawUrl).href;
+                return href === targetHref ? fetch(input, init) : boundedFetch(input, init);
               },
             });
       this.http = transport instanceof StreamableHTTPClientTransport ? transport : undefined;
@@ -313,15 +343,17 @@ export class Registry {
 
   async reconcile() {
     const names = new Set([...this.servers.keys(), ...this.runtime.servers.keys()]);
+    const namesToReplace: string[] = [];
     for (const name of names) {
       const current = this.servers.get(name);
       const next = this.runtime.get(name);
       if (!next || !next.enabled) {
-        if (current) await this.replace(name);
+        if (current) namesToReplace.push(name);
       } else if (!current || !isDeepStrictEqual(current.config, next)) {
-        await this.replace(name);
+        namesToReplace.push(name);
       }
     }
+    await Promise.all(namesToReplace.map((name) => this.replace(name)));
   }
 
   async list() {

@@ -85,43 +85,45 @@ function parseCredentials(raw: string): Credentials {
 }
 
 async function findOAuthSecrets(ctx: PluginContext, name: string): Promise<StoredOAuthSecret[]> {
-  const found: StoredOAuthSecret[] = [];
-  for (const provider of providers(ctx)) {
-    try {
-      const metadata = await call<unknown>(ctx, provider, "getMetadata", {
-        name,
-        scope: pluginScope(ctx.name),
-      });
-      if (
-        typeof metadata !== "object" ||
-        metadata === null ||
-        !("id" in metadata) ||
-        typeof metadata.id !== "string" ||
-        !("name" in metadata) ||
-        metadata.name !== name ||
-        !("scope" in metadata) ||
-        typeof metadata.scope !== "object" ||
-        metadata.scope === null ||
-        !("provider" in metadata) ||
-        metadata.provider !== provider ||
-        !("plugin" in metadata.scope) ||
-        metadata.scope.plugin !== ctx.name ||
-        !("kind" in metadata.scope) ||
-        metadata.scope.kind !== "plugin"
-      )
-        continue;
-      found.push({
-        name,
-        provider,
-        id: metadata.id,
-        ...("version" in metadata && typeof metadata.version === "number" ? { version: metadata.version } : {}),
-        ...("updatedAt" in metadata && typeof metadata.updatedAt === "string" ? { updatedAt: metadata.updatedAt } : {}),
-      });
-    } catch (error) {
-      if (!isMissing(error)) throw new Error("Could not find saved OAuth credentials.");
-    }
-  }
-  return found;
+  const results = await Promise.all(
+    providers(ctx).map(async (provider): Promise<StoredOAuthSecret | undefined> => {
+      try {
+        const metadata = await call<unknown>(ctx, provider, "getMetadata", {
+          name,
+          scope: pluginScope(ctx.name),
+        });
+        if (
+          typeof metadata !== "object" ||
+          metadata === null ||
+          !("id" in metadata) ||
+          typeof metadata.id !== "string" ||
+          !("name" in metadata) ||
+          metadata.name !== name ||
+          !("scope" in metadata) ||
+          typeof metadata.scope !== "object" ||
+          metadata.scope === null ||
+          !("provider" in metadata) ||
+          metadata.provider !== provider ||
+          !("plugin" in metadata.scope) ||
+          metadata.scope.plugin !== ctx.name ||
+          !("kind" in metadata.scope) ||
+          metadata.scope.kind !== "plugin"
+        )
+          return undefined;
+        return {
+          name,
+          provider,
+          id: metadata.id,
+          ...("version" in metadata && typeof metadata.version === "number" ? { version: metadata.version } : {}),
+          ...("updatedAt" in metadata && typeof metadata.updatedAt === "string" ? { updatedAt: metadata.updatedAt } : {}),
+        };
+      } catch (error) {
+        if (!isMissing(error)) throw new Error("Could not find saved OAuth credentials.");
+        return undefined;
+      }
+    }),
+  );
+  return results.filter((entry): entry is StoredOAuthSecret => entry !== undefined);
 }
 
 async function findOAuthSecret(ctx: PluginContext, name: string): Promise<StoredOAuthSecret | undefined> {
@@ -156,20 +158,22 @@ export async function saveOAuthCredentials(
   previous?: StoredOAuthSecret,
 ): Promise<StoredOAuthSecret | undefined> {
   const hasCredentials = !!(credentials.client || credentials.tokens);
-  const current = previous ?? (await findOAuthSecret(ctx, name));
   if (!hasCredentials) {
     const records = await findOAuthSecrets(ctx, name);
-    if (current && !records.some((record) => record.provider === current.provider && record.id === current.id))
-      records.push(current);
-    for (const ref of records) {
-      try {
-        await call(ctx, ref.provider, "delete", { id: ref.id });
-      } catch {
-        throw new Error("Could not forget saved OAuth credentials.");
-      }
-    }
+    if (previous && !records.some((record) => record.provider === previous.provider && record.id === previous.id))
+      records.push(previous);
+    await Promise.all(
+      records.map(async (ref) => {
+        try {
+          await call(ctx, ref.provider, "delete", { id: ref.id });
+        } catch {
+          throw new Error("Could not forget saved OAuth credentials.");
+        }
+      }),
+    );
     return undefined;
   }
+  const current = previous ?? (await findOAuthSecret(ctx, name));
 
   const value = JSON.stringify(credentials);
   if (current && !providers(ctx).includes(current.provider))

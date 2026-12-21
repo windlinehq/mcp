@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@windline/sdk": "link:../core/packages/sdk",
+    "@windline/sdk": "0.5.1",
     "@modelcontextprotocol/client": "2.6.0",
     "zod": "^4.2.0"
   },

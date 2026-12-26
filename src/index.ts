@@ -4,6 +4,7 @@ import { validateConfig } from "./config";
 import { createConfigExtension } from "./config-details";
 import { RuntimeConfig } from "./config-runtime";
 import { Registry } from "./servers";
+import { run } from "./cli";
 
 type State = {
   runtime: RuntimeConfig;
@@ -53,6 +54,7 @@ export function createMcpPlugin() {
       validateConfig(values);
     },
     async describe(query: ConfigQuery) {
+      if (context?.cliInvocation) return {};
       return (await ready()).config.describe?.(query) ?? {};
     },
     async action(invocation: ConfigInvocation) {
@@ -62,6 +64,7 @@ export function createMcpPlugin() {
 
   const plugin: PluginDefinition = {
     config,
+    run,
     scopes: {
       "tools@1": bind<ToolsScopeProvider>(
         ["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"],
@@ -71,9 +74,16 @@ export function createMcpPlugin() {
     init(ctx) {
       context = ctx;
       unsubscribe = ctx.config.onChange(async (next) => {
+        if (ctx.cliInvocation && !opening) return;
         const state = await ready();
-        await state.runtime.reconcile(next);
-        await state.registry.reconcile();
+        if (ctx.cliInvocation) {
+          // Rebuild the lazy runtime if another CLI command has used the tools.
+          opening = undefined;
+          await state.tools.close();
+        } else {
+          await state.runtime.reconcile(next);
+          await state.registry.reconcile();
+        }
       });
     },
     async unload() {

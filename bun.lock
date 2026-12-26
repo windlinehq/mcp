@@ -6,7 +6,7 @@
       "name": "@windline/mcp",
       "dependencies": {
         "@modelcontextprotocol/client": "2.6.0",
-        "@windline/sdk": "0.6.0",
+        "@windline/sdk": "0.7.1",
         "zod": "^4.2.0",
       },
       "devDependencies": {
@@ -29,7 +29,7 @@
 
     "@windline/core": ["@windline/core@link:../core", { "bin": { "windline": "./bin/windline.ts" } }],
 
-    "@windline/sdk": ["@windline/sdk@0.6.0", "", {}, "sha512-RHgTcPUkyQ+TxzBs9ifhisfW/U5yO0HyDYrg7i1Bjy9nPVeumgzjNGGbWHxbcvE+3TndYGbzw46O03gtPzPElA=="],
+    "@windline/sdk": ["@windline/sdk@0.7.1", "", {}, "sha512-LYvR9QboX+DSJVF3gTE5jbKWbhboQDoMwJEKAPgbzAZOpUXxmzzdakXmIqA+XySbLOO7poMyIlX2HO+4KOwRKw=="],
 
     "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 

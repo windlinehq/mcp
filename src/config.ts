@@ -8,7 +8,7 @@ export interface SecretLink {
 }
 
 const line = z.string().trim().min(1).regex(/^[^\r\n\0]+$/);
-const serverName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,23}$/);
+export const serverName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,23}$/);
 
 export function secureUrl(parsed: URL) {
   return (
@@ -32,13 +32,19 @@ export const secretLinkSchema = z.strictObject({
 
 const common = { enabled: z.boolean().default(true) };
 export const environmentSchema = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().regex(/^[^\0]*$/));
+export const argumentsSchema = z.array(z.string().regex(/^[^\0]*$/));
+export const headerSchema = z.string().regex(/^[A-Za-z][A-Za-z0-9-]*$/).refine(
+  (value) => !/^(host|content-length|accept|content-type|connection|transfer-encoding|mcp-.*)$/i.test(value),
+  "Choose an authentication header.",
+);
+export const callbackPortSchema = z.int().min(1024).max(65535);
 
 export const serverConfigSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...common,
     kind: z.literal("stdio"),
     command: line,
-    args: z.array(z.string().regex(/^[^\0]*$/)).default([]),
+    args: argumentsSchema.default([]),
     cwd: line.optional(),
     envRef: secretLinkSchema.optional(),
   }),
@@ -47,14 +53,7 @@ export const serverConfigSchema = z.discriminatedUnion("kind", [
     ...common,
     kind: z.literal("apiKey"),
     url,
-    header: z
-      .string()
-      .regex(/^[A-Za-z][A-Za-z0-9-]*$/)
-      .default("Authorization")
-      .refine(
-        (value) => !/^(host|content-length|accept|content-type|connection|transfer-encoding|mcp-.*)$/i.test(value),
-        "Choose an authentication header.",
-      ),
+    header: headerSchema.default("Authorization"),
     keyRef: secretLinkSchema,
   }),
   z.strictObject({
@@ -63,7 +62,7 @@ export const serverConfigSchema = z.discriminatedUnion("kind", [
     url,
     clientId: line.optional(),
     scope: line.optional(),
-    port: z.int().min(1024).max(65535).default(33418),
+    port: callbackPortSchema.default(33418),
   }),
 ]);
 

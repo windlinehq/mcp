@@ -15,6 +15,10 @@ Restart Windline to load the plugin. For development, run `bun install` and use 
 
 ## Configure servers
 
+Run `windline plugin mcp setup` in a terminal to add a server. The wizard supports local commands, Streamable HTTP, API key references and OAuth. It asks for a new name and previews the transport and enabled state before saving. Enable only servers you trust. For API keys and local command environments, prepare the Windline secret first and enter its provider and ID. Keep secret values out of commands, arguments and URLs. The wizard accepts endpoint URLs without query parameters.
+
+New servers start disabled unless you opt in. To enable one later, set `enabled = true` in the MCP config. Use **Sign in** in the config view for an enabled OAuth server. The setup command saves configuration only. A running Windline runtime can connect to enabled servers as soon as it reads the change. If needed, run `windline plugin reload mcp`.
+
 Add server records beneath `[windline-mcp.servers.<name>]`. Names may contain letters, digits and hyphens and must be 1–24 characters. Each server supports `stdio`, `http`, `apiKey` or `oauth`.
 
 ```toml
@@ -70,4 +74,4 @@ The MCP plugin needs `secret.plugin.windline-mcp.read`, `.write`, `.rotate` and 
 
 ## Verify
 
-Run `bun install --frozen-lockfile`, `bun run typecheck` and `bun test`. The tests use an isolated Windline home, subprocesses and loopback servers. No external credentials are needed.
+Run `bun install --frozen-lockfile`, `bun run typecheck` and `bun test`. The tests use an isolated Windline home, subprocesses and loopback servers. No external credentials are needed. Run `bun test test/setup.test.ts` to exercise guided setup without launching MCP servers.
